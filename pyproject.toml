@@ -26,7 +26,11 @@ dependencies = ["rich>=13.0"]
 
 [project.optional-dependencies]
 bot = [
-    "aiogram>=3.30,<4",
+    # Capped to what the local Bot API server can answer. A newer aiogram marks
+    # fields as required that an older server never sends, and 3.34 failed on the
+    # first call the bot makes, before it could serve anyone. Raise this only
+    # together with the server.
+    "aiogram>=3.30,<3.32",
     "aiosqlite>=0.20",
     # aiogram needs this to stream files from a local Bot API server's disk.
     "aiofiles>=23.0",
