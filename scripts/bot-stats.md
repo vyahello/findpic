@@ -1,4 +1,6 @@
-# `bot-stats.py` — who used the bot, and what they sent
+# `bot-stats.py` — who used the bot
+
+[← Back to the README](../README.md)
 
 One script, three ways to reach the bot's database. Which one you want depends
 only on **where the database is relative to where you are typing**.
@@ -9,8 +11,7 @@ from your laptop     scripts/bot-stats.py --ssh you@server
 on a copy            scripts/bot-stats.py --db findpic-bot.sqlite3
 ```
 
-Everything after that — the filters, the CSV, the export — is identical in all
-three.
+Everything after that — the filters, the CSV — is identical in all three.
 
 ---
 
@@ -53,15 +54,6 @@ Two things that follow from doing it that way:
   works on the unpacked copy, never the live file. The worst case is catching
   the database mid-write, which SQLite's write-ahead log exists to survive —
   and the `-wal` file is pulled along with it, so recent activity is not lost.
-
-### Why the *photos* do not need this
-
-The archive is a **bind mount** — an ordinary directory on the host, mounted
-into the container at `/archive`. So `--export` reads those files straight off
-the disk. Only the database is inside a volume.
-
-That is the whole asymmetry: database → volume → needs `--docker`; photos →
-bind mount → does not.
 
 ---
 
@@ -126,7 +118,7 @@ cd ~/findpic
 python3 scripts/bot-stats.py --docker
 ```
 
-On this laptop `scripts/bot-stats.py` works directly (it is executable and has
+On your own machine `scripts/bot-stats.py` works directly (it is executable and has
 a `#!/usr/bin/env python3` line). It does **not** need the `findpic` venv —
 that is only for the `findpic` command itself.
 
@@ -141,6 +133,63 @@ so the totals and the ledger can never disagree.
 ```
 scripts/bot-stats.py --docker --photos --limit 0     # the ledger, all of it
 scripts/bot-stats.py --docker                        # ledger + summaries
+```
+
+The sample below is synthetic, from a seeded database. A report about who uses a
+bot should not demonstrate itself on real people's accounts.
+
+```
+  4 accounts known · 4 of them active, over the whole history
+  92 interactions · 64 pictures sent · 59 analysed · 5 turned away
+  26 arrived with no camera in them
+
+WHAT WAS SENT  59 analysed · 5 turned away · 4 shown
+  when (UTC)  who          camera            os         sent  type found
+  ──────────────────────────────────────────────────────────────────────
+  08-27 14:30 John Doe     Google Pixel 8    Android 14 file  JPEG serial edite…
+  08-27 18:42 John Doe     —                 —          photo JPEG stripped
+  08-27 23:29 John Doe     —                 —          photo JPEG stripped
+  08-29 20:53 Sam          · too_big — file over the size limit
+  … 60 earlier not shown — --limit 0 for all
+
+WHO
+  id          name         username     lang  camera              pics  last
+  1002        John Doe     @jdoe        en    Google Pixel 8       22 08-27
+  1004        Sam          @lurker      en    —                    17 08-29
+  1003        Марко        —            uk    samsung SM-S918B     15 08-26
+  1001        Olena K      @olena_k     uk    Apple iPhone 14 P…   10 08-28★
+  ★ Telegram Premium · pics counts what they sent, refusals included
+
+DEVICES  (read out of the photos, not from Telegram)
+  camera                   pics  os                    who
+  Google Pixel 8             14  Android 14 (14)       John Doe (14)
+  samsung SM-S918B           10  One UI 6.1 (10)       Марко (10)
+  Apple iPhone 14 Pro         9  iOS 17.4.1 (9)        Olena K (9)
+  (no camera in the file)    26  stripped before it reached the bot
+
+  how they sent it  as a file 47 · as a photo 12
+  file types        JPEG 44 · HEIC 15
+
+WHAT THE PICTURES WERE
+  originality       unknown 26 · good 18 · fair 10 · poor 5
+  privacy           good 26 · poor 14 · fair 11 · bad 8
+  structure         good 59
+  most found        platform.stripped 37 · privacy.gps_location 22
+  carried           22 with GPS · 11 with a serial · 26 already stripped
+  buttons pressed   clean offered on 33 → tags 5 · clean 5 · backup 3
+  analysis took     median 1.1 s · slowest 2.4 s
+  file size         median 5.4 MB · largest 7.4 MB
+  tags per photo    median 122 · most 186
+
+WHERE THE PICTURES WERE TAKEN  (from the photo's own tags)
+  countries         US 8 · PL 7 · UA 7
+  places            Portland, Oregon 8 · Kraków, Lesser Poland 7 · Lviv, Lviv…
+  camera clock      +02:00 19 · -05:00 14
+  26 of 59 carried no capture data at all
+
+TURNED AWAY OR BROKEN
+  quota            4  hit the daily limit         Марко (2), John Doe (1), Sam …
+  too_big          1  file over the size limit    Sam (1)
 ```
 
 ### Two columns that are not what they look like
@@ -194,42 +243,9 @@ given up and taken over, the id cannot.
 --json                    the whole report as JSON
 --csv roster.csv          one row per account
 --csv-photos photos.csv   one row per picture
---export DIR              copy the kept pictures into DIR, one folder per sender
 --limit 0                 no row cap on any table
 --no-color                plain text, for a pipe or a log
 ```
-
-`--export` needs to reach the archive as well as the database, and does so the
-same way you reached the database — directly on the server, over ssh from your
-laptop.
-
-```bash
-# on the server
-scripts/bot-stats.py --docker --all --export ~/exported
-
-# from your laptop
-scripts/bot-stats.py --ssh you@server --all --export ~/photos
-```
-
-It lays them out to be read rather than to be deduplicated:
-
-```
-~/photos/
-  someone-5829771410/
-    2026-08-29/
-      2026-08-29 15-39 Apple iPhone X 01dde9b2.jpg
-  id7332288724/
-    2026-08-22/
-      2026-08-22 21-15 no camera fc68d2f9.jpg
-```
-
-Folder is the sender — username first, numeric id after it, `id<number>` when
-there is no username. Filename is date, time, camera, then eight hex of the
-SHA-256, which is the key that joins it to `--csv-photos`. `no camera` means
-the picture arrived already stripped.
-
-If the bot recorded an archive path that is wrong for where you are running,
-override it with `--archive DIR` (or `ARCHIVE_DIR` in the environment).
 
 ---
 
