@@ -50,7 +50,9 @@ services:
       ARCHIVE_MAX_TOTAL_MB: "4096"
       ARCHIVE_MAX_USER_MB: "512"
       ARCHIVE_MIN_FREE_MB: "2048"
-      ARCHIVE_RETENTION_DAYS: "30"
+      # 0 keeps every picture until you delete it. A number of days here, or in
+      # deploy/.env, deletes them for good once they are that old.
+      ARCHIVE_RETENTION_DAYS: ${ARCHIVE_RETENTION_DAYS:-0}
       # The janitor owns deletion; this process has no write access there.
       DELETE_SOURCE_FILES: "0"
     volumes:

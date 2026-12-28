@@ -845,7 +845,7 @@ class Storage:
             row = await cursor.fetchone()
         return int(row["held"]) if row else 0
 
-    async def purge_old_events(self, keep_days: int) -> tuple[int, list[str]]:
+    async def purge_old_events(self, keep_days: int) -> int:
         """Forget interactions older than the retention window.
 
         The account row goes with the last of its interactions. Keeping a name,
@@ -855,30 +855,32 @@ class Storage:
         has to be. Anyone still active keeps their row, because they still have
         events; only somebody who has been quiet for the whole window is dropped.
 
+        A picture still on disk keeps its row, and its sender's, however old it
+        is. How long a file lives is the archive's own setting; this window used
+        to delete the row and hand the file back to be unlinked with it, so an
+        archive told to keep pictures forever lost them at ninety days anyway.
+        The row goes on the first pass after the file has.
+
         ``keep_days <= 0`` keeps everything indefinitely, which is a decision the
         operator has to make deliberately in the configuration.
         """
         if keep_days <= 0:
-            return 0, []
+            return 0
         cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=keep_days)).isoformat(
             timespec="seconds"
         )
-        # Any kept picture that is about to lose its row, so the caller can
-        # unlink the file first. Deleting the row alone strands the photograph
-        # on disk with nothing in the database naming it — invisible to the
-        # report, uncounted against the disk budget, and never deleted by
-        # anything. The archive's own clock normally reaches these first; it
-        # does not when the bot has been off for longer than the window.
-        async with self.db.execute(
-            "SELECT rel_path FROM photos WHERE at < ? AND rel_path IS NOT NULL",
-            (cutoff,),
-        ) as cursor:
-            stranded = [row["rel_path"] for row in await cursor.fetchall()]
-
         cursor = await self.db.execute("DELETE FROM events WHERE at < ?", (cutoff,))
         removed = cursor.rowcount or 0
-        await self.db.execute("DELETE FROM photos WHERE at < ?", (cutoff,))
-        if removed:
+        # Never a row whose file is still there. Deleting it would strand the
+        # photograph on disk with nothing in the database naming it — invisible
+        # to the report, uncounted against the disk budget, and never deleted
+        # by anything.
+        cursor = await self.db.execute(
+            "DELETE FROM photos WHERE at < ? AND rel_path IS NULL", (cutoff,)
+        )
+        # Either one: a picture can outlive the last of its sender's events, and
+        # then its row is the only thing that was still holding their name.
+        if removed or cursor.rowcount:
             # Both tables, or a name vanishes from the ledger while that
             # person's pictures are still on file — unattributable rows, which
             # is the exact opposite of what the archive is for. `photos.user_id`
@@ -889,4 +891,4 @@ class Storage:
                 "   AND user_id NOT IN (SELECT user_id FROM photos)"
             )
         await self.db.commit()
-        return removed, stranded
+        return removed

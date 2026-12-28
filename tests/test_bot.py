@@ -8,6 +8,7 @@ markup on its way into a message.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import functools
 from pathlib import Path
@@ -295,9 +296,7 @@ async def test_old_records_are_forgotten(storage: Storage) -> None:
     await storage.record_event(Person(7, "gone"), kind="photo")
     await storage.db.execute("UPDATE events SET at = '2020-01-01T00:00:00+00:00'")
     await storage.db.commit()
-    removed, stranded = await storage.purge_old_events(keep_days=30)
-    assert removed == 1
-    assert stranded == [], "nothing was archived, so nothing is left on disk"
+    assert await storage.purge_old_events(keep_days=30) == 1
     assert await rows(storage, "SELECT * FROM events") == []
     assert await rows(storage, "SELECT * FROM people") == []
 
@@ -308,7 +307,7 @@ async def test_forgetting_the_quiet_keeps_the_active(storage: Storage) -> None:
     await storage.record_event(Person(8, "here"), kind="photo")
     await storage.db.commit()
 
-    assert (await storage.purge_old_events(keep_days=30))[0] == 1
+    assert await storage.purge_old_events(keep_days=30) == 1
     assert [person["username"] for person in await rows(storage, "SELECT * FROM people")] == [
         "here"
     ]
@@ -319,7 +318,7 @@ async def test_zero_retention_keeps_everything(storage: Storage) -> None:
     await storage.record_event(Person(7), kind="photo")
     await storage.db.execute("UPDATE events SET at = '2020-01-01T00:00:00+00:00'")
     await storage.db.commit()
-    assert await storage.purge_old_events(keep_days=0) == (0, [])
+    assert await storage.purge_old_events(keep_days=0) == 0
     assert len(await rows(storage, "SELECT * FROM events")) == 1
     assert len(await rows(storage, "SELECT * FROM people")) == 1
 
@@ -1207,34 +1206,96 @@ async def test_the_archive_accounting_counts_blobs_not_rows(storage: Storage) ->
     assert saved == 2000, "two sends cost nothing"
 
 
-async def test_a_row_never_goes_without_naming_its_file_first(storage: Storage) -> None:
-    """Deleting the row alone strands the picture on disk forever.
-
-    The archive's own clock normally reaches these first — it is clamped to be
-    the shorter of the two — but not when the bot has been off for longer than
-    the whole analytics window, which is exactly the case where a pile of
-    strangers' photographs would otherwise be left behind with nothing in the
-    database naming them: invisible to the report, uncounted against the disk
-    budget, and deleted by nothing.
-    """
+async def an_old_picture(storage: Storage, archive, tmp_path: Path) -> str:
+    """A real file on disk, sent long before any window, with its row and event."""
     from findpic.bot.storage import PhotoRecord
 
-    await storage.record_event(Person(7), kind="file")
+    stored = archive.store(a_photo(tmp_path), user_id=7, when="20200101T000000Z", username="alice")
+    await storage.record_event(Person(7, "alice"), kind="file")
     await storage.record_photo(
         PhotoRecord(
             user_id=7,
             at="2020-01-01T00:00:00+00:00",
-            rel_path="by-date/2020-01-01/kept.jpg",
-            state="stored",
+            sha256=stored.sha256,
+            bytes_kept=stored.size,
+            rel_path=stored.rel_path,
+            state=stored.state,
         )
     )
     await storage.db.execute("UPDATE events SET at = '2020-01-01T00:00:00+00:00'")
     await storage.db.commit()
+    return stored.rel_path
 
-    removed, stranded = await storage.purge_old_events(keep_days=30)
-    assert removed == 1
-    assert stranded == ["by-date/2020-01-01/kept.jpg"]
+
+async def one_cleanup_pass(storage: Storage, monkeypatch: pytest.MonkeyPatch, config) -> None:
+    """The real loop, stopped where it would start waiting for the next hour."""
+    from findpic.bot import runner
+
+    async def stop(_seconds: float) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runner.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await runner.cleanup_loop(storage, config)
+
+
+async def test_an_archived_picture_outlives_the_analytics_window(
+    storage: Storage, archive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every picture was deleted at thirty days, and would have been at ninety.
+
+    The operator asked for every photo to be kept and found a directory of empty
+    folders. Two clocks were deleting them, so turning off the archive's own was
+    not enough: the analytics window unlinked whatever it was about to forget.
+    """
+    rel_path = await an_old_picture(storage, archive, tmp_path)
+    config = Config(token=TOKEN, archive_dir=archive.root, analytics_retention_days=90)
+    await one_cleanup_pass(storage, monkeypatch, config)
+
+    assert archive.resolve(rel_path) is not None, "the picture is still on disk"
+    assert (await rows(storage, "SELECT rel_path FROM photos"))[0]["rel_path"] == rel_path
+    assert (await rows(storage, "SELECT username FROM people"))[0]["username"] == "alice"
+    assert await rows(storage, "SELECT * FROM events") == [], "the usage log still expires"
+
+
+async def test_a_retention_window_still_deletes_when_one_is_set(
+    storage: Storage, archive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """And once the file has gone, nothing holds the row or the name any more."""
+    rel_path = await an_old_picture(storage, archive, tmp_path)
+    config = Config(
+        token=TOKEN,
+        archive_dir=archive.root,
+        archive_retention_days=30,
+        analytics_retention_days=90,
+    )
+    await one_cleanup_pass(storage, monkeypatch, config)
+    assert archive.resolve(rel_path) is None
+    assert (await rows(storage, "SELECT state FROM photos"))[0]["state"] == "evicted"
+
+    await one_cleanup_pass(storage, monkeypatch, config)
     assert await rows(storage, "SELECT * FROM photos") == []
+    assert await rows(storage, "SELECT * FROM people") == []
+
+
+def test_pictures_are_kept_until_told_otherwise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """And a limit longer than the analytics window is not cut down to it."""
+    monkeypatch.setenv("BOT_TOKEN", TOKEN)
+    monkeypatch.setenv("ARCHIVE_DIR", "/archive")
+    monkeypatch.setenv("ANALYTICS_RETENTION_DAYS", "90")
+    monkeypatch.delenv("ARCHIVE_RETENTION_DAYS", raising=False)
+    config = Config.from_env(use_env_file=False)
+    assert config.archive_retention_days == 0
+    assert "kept forever" in config.describe()
+
+    monkeypatch.setenv("ARCHIVE_RETENTION_DAYS", "365")
+    assert Config.from_env(use_env_file=False).archive_retention_days == 365
+
+
+def test_the_deployment_does_not_set_a_limit_of_its_own() -> None:
+    """The thirty days that emptied the archive were written here, not in code."""
+    compose = Path(__file__).parents[1] / "deploy" / "docker-compose.yml"
+    assert "ARCHIVE_RETENTION_DAYS: ${ARCHIVE_RETENTION_DAYS:-0}" in compose.read_text()
 
 
 @pytest.mark.skipif(not ExifTool.available(), reason="exiftool is not installed")
@@ -1430,6 +1491,33 @@ def test_evicting_removes_both_names(archive, tmp_path: Path) -> None:
     assert archive.discard(stored.rel_path) > 0
     assert not list((archive.root / "by-user").rglob("*.jpg"))
     assert not list((archive.root / "objects").rglob("*.jpg"))
+
+
+def test_evicting_takes_the_empty_folders_with_it(archive, tmp_path: Path) -> None:
+    """A dated folder with nothing in it reads as a picture that went missing.
+
+    Only what this emptied: another day, and another person, stay put.
+    """
+    old = archive.store(a_photo(tmp_path), user_id=7, when="20260905T151933Z", username="alice")
+    archive.store(
+        a_photo(tmp_path, payload=b"two"), user_id=7, when="20260906T151933Z", username="alice"
+    )
+    gone = archive.store(
+        a_photo(tmp_path, payload=b"three"), user_id=8, when="20260905T160000Z", username="bob"
+    )
+
+    archive.discard(old.rel_path)
+    assert (archive.root / "by-date" / "2026-09-05").is_dir(), "bob's is still in it"
+    assert not (archive.root / "by-user" / "alice-7" / "2026-09-05").exists()
+    assert (archive.root / "by-user" / "alice-7" / "2026-09-06").is_dir()
+
+    archive.discard(gone.rel_path)
+    assert not (archive.root / "by-date" / "2026-09-05").exists()
+    assert not (archive.root / "by-user" / "bob-8").exists()
+
+    last = next((archive.root / "by-date").rglob("*.jpg"))
+    archive.discard(str(last.relative_to(archive.root)))
+    assert (archive.root / "by-date").is_dir() and (archive.root / "by-user").is_dir()
 
 
 def test_the_digest_is_found_by_shape_not_by_position(archive, tmp_path: Path) -> None:

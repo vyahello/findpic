@@ -416,9 +416,9 @@ worth having on disk.
 
 Caps on total bytes, per person, per file and free space remaining — a new
 picture is refused when one is reached, rather than an old one deleted to make
-room; a retention window clamped to the analytics one, because past
-that the sender's name is deleted and a photograph nobody can attribute is worse
-than no photograph. Nothing in the archive can fail an analysis: every outcome,
+room. Pictures are kept until you delete them, unless `ARCHIVE_RETENTION_DAYS`
+sets a limit, and the record of who sent one is kept for as long as the picture
+is. Nothing in the archive can fail an analysis: every outcome,
 including the refusals, is a row with a state, since an archive whose failures
 are invisible is worse than none.
 
@@ -473,7 +473,8 @@ report labels them:
   active, which places their waking day on the clock. Neither is a location.
 
 Recording is on by default. `ANALYTICS=0` turns it off and
-`ANALYTICS_RETENTION_DAYS` sets the window. Message text is never recorded
+`ANALYTICS_RETENTION_DAYS` sets the window, which never applies to a picture the
+archive still holds or to the record of who sent it. Message text is never recorded
 under any setting, and neither is a filename beyond its extension.
 
 ## When the metadata is gone

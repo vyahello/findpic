@@ -46,6 +46,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -62,6 +63,12 @@ OBJECTS = "objects"
 BY_DATE = "by-date"
 BY_USER = "by-user"
 SCRATCH = ".tmp"
+
+#: Held while a browsable folder is created and linked into, and while an empty
+#: one is removed. Storing and purging run on different threads and through
+#: different :class:`Archive` instances, so without it a folder could disappear
+#: between being made and being used.
+_FOLDERS = threading.Lock()
 
 #: A Telegram username: letters, digits and underscores, 5 to 32 characters.
 #: Validated rather than trusted, and the reason a handle may go into a path
@@ -380,9 +387,10 @@ class Archive:
         day = f"{when[:4]}-{when[4:6]}-{when[6:8]}"
         who = self.folder_for(user_id, username)
 
-        primary = self._place(
-            self.root / BY_DATE / day, f"{stamp}-{who}-{digest[:8]}", suffix, blob
-        )
+        with _FOLDERS:
+            primary = self._place(
+                self.root / BY_DATE / day, f"{stamp}-{who}-{digest[:8]}", suffix, blob
+            )
         # The same *filename* under by-user, not a shorter one. The handle is
         # then redundant with the directory it sits in — and that redundancy is
         # the point: eviction can find one name from the other without parsing
@@ -391,7 +399,7 @@ class Archive:
         #
         # Best effort: failing here must not lose the picture, which the primary
         # link already holds.
-        with contextlib.suppress(OSError):
+        with _FOLDERS, contextlib.suppress(OSError):
             target = self.root / BY_USER / who / day / primary.name
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists():
@@ -531,6 +539,7 @@ class Archive:
             blob = self._blob_for(link)
             self._unlink_siblings(link)
             link.unlink()
+            self._prune(link.parent)
             freed = 0
             if blob is not None and blob.exists() and blob.stat().st_nlink == 1:
                 freed = blob.stat().st_size
@@ -552,9 +561,25 @@ class Archive:
         glob rather than a scan — and why the filename was made identical in
         both trees in the first place.
         """
-        for sibling in (self.root / BY_USER).glob(f"*/{link.parent.name}/{link.name}"):
+        # Listed first, because pruning removes folders the glob is walking.
+        for sibling in list((self.root / BY_USER).glob(f"*/{link.parent.name}/{link.name}")):
             with contextlib.suppress(OSError):
                 sibling.unlink()
+                self._prune(sibling.parent)
+
+    def _prune(self, folder: Path) -> None:
+        """Remove a browsable folder this left empty, and its parent if that is too.
+
+        A dated folder with nothing in it reads as "pictures were lost here".
+        ``rmdir`` refuses a folder that still holds anything, which is what stops
+        the climb; the two views themselves always stay.
+        """
+        views = [(self.root / view).resolve() for view in (BY_DATE, BY_USER)]
+        folder = folder.resolve()
+        with _FOLDERS, contextlib.suppress(OSError):
+            while any(view in folder.parents for view in views):
+                folder.rmdir()
+                folder = folder.parent
 
     def _blob_for(self, link: Path) -> Path | None:
         """The content-addressed copy a browsable name points at.

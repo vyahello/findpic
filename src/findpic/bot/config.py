@@ -41,19 +41,6 @@ def _env_ids(name: str) -> frozenset[int]:
     return frozenset(ids)
 
 
-def _archive_retention() -> int:
-    """How long a kept picture is kept, never longer than its own row.
-
-    Past the analytics window the person's name is deleted, so a picture that
-    outlived it would be a stranger's photograph that no report can attribute —
-    worse than not keeping it. 0 on the analytics side means "keep forever",
-    which imposes no ceiling at all.
-    """
-    days = _env_int("ARCHIVE_RETENTION_DAYS", 30)
-    analytics = _env_int("ANALYTICS_RETENTION_DAYS", 90)
-    return min(days, analytics) if analytics > 0 else days
-
-
 class ConfigError(RuntimeError):
     """The bot cannot start with the configuration it was given."""
 
@@ -160,7 +147,8 @@ class Config:
     #: Total bytes of distinct pictures. A new picture is refused past this
     #: — nothing is deleted to make room, because deleting somebody's
     #: photograph to store a stranger's is not a trade this should make on
-    #: its own. The retention window is what frees space.
+    #: its own. Only a retention window frees space, and by default there is
+    #: none.
     archive_max_total_bytes: int = 4 * 1024 * 1024 * 1024
     #: Per person, so one enthusiast cannot fill the disk on their own. Note
     #: that an admin bypasses the throttle and the daily quota entirely, so for
@@ -169,9 +157,10 @@ class Config:
     #: Stop archiving when the filesystem has less than this free. The first
     #: thing a full disk breaks is the write the bot needs to answer anyone.
     archive_min_free_bytes: int = 2 * 1024 * 1024 * 1024
-    #: How long a kept picture is kept. Clamped to the analytics window when
-    #: that is shorter, so a file can never outlive the row that says whose it is.
-    archive_retention_days: int = 30
+    #: How long a kept picture is kept; 0 keeps it until the operator deletes
+    #: it. Independent of the analytics window: a picture still on disk keeps
+    #: the row that says whose it is, however old both are.
+    archive_retention_days: int = 0
     #: The same directory as the host sees it. Never opened — `archive_dir` is
     #: the one this process uses. This is written into the database so that a
     #: report run anywhere else knows where the files really are; the container
@@ -259,7 +248,7 @@ class Config:
             archive_max_total_bytes=_env_int("ARCHIVE_MAX_TOTAL_MB", 4096) * 1024 * 1024,
             archive_max_user_bytes=_env_int("ARCHIVE_MAX_USER_MB", 512) * 1024 * 1024,
             archive_min_free_bytes=_env_int("ARCHIVE_MIN_FREE_MB", 2048) * 1024 * 1024,
-            archive_retention_days=_archive_retention(),
+            archive_retention_days=_env_int("ARCHIVE_RETENTION_DAYS", 0),
             archive_host_dir=os.environ.get("ARCHIVE_HOST_DIR", "").strip(),
             database_path=Path(os.environ.get("DATABASE_PATH", "/data/findpic-bot.sqlite3")),
             work_dir=Path(os.environ.get("WORK_DIR", "/tmp/findpic")),
